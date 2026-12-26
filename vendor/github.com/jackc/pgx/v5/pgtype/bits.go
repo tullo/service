@@ -2,7 +2,6 @@ package pgtype
 
 import (
 	"database/sql/driver"
-	"encoding/binary"
 	"fmt"
 
 	"github.com/jackc/pgx/v5/internal/pgio"
@@ -114,6 +113,14 @@ func (encodePlanBitsCodecText) Encode(value any, buf []byte) (newBuf []byte, err
 		return nil, nil
 	}
 
+	if int64(bits.Len) > int64(len(bits.Bytes))*8 {
+		return nil, fmt.Errorf("invalid Bits: Len %d requires %d bytes, have %d", bits.Len, (int64(bits.Len)+7)/8, len(bits.Bytes))
+	}
+
+	if bits.Len == 0 && buf == nil {
+		return []byte{}, nil
+	}
+
 	for i := int32(0); i < bits.Len; i++ {
 		byteIdx := i / 8
 		bitMask := byte(128 >> byte(i%8))
@@ -162,20 +169,31 @@ func (c BitsCodec) DecodeValue(m *Map, oid uint32, format int16, src []byte) (an
 type scanPlanBinaryBitsToBitsScanner struct{}
 
 func (scanPlanBinaryBitsToBitsScanner) Scan(src []byte, dst any) error {
-	scanner := (dst).(BitsScanner)
+	scanner := dst.(BitsScanner)
 
 	if src == nil {
 		return scanner.ScanBits(Bits{})
 	}
 
-	if len(src) < 4 {
-		return fmt.Errorf("invalid length for bit/varbit: %v", len(src))
+	r := pgio.NewReader(src)
+
+	bitLen := r.Int32()
+	if err := r.Err(); err != nil {
+		return fmt.Errorf("invalid length for bit/varbit: %w", err)
+	}
+	if bitLen < 0 {
+		return fmt.Errorf("invalid length for bit/varbit: bitLen=%d", bitLen)
 	}
 
-	bitLen := int32(binary.BigEndian.Uint32(src))
-	rp := 4
-	buf := make([]byte, len(src[rp:]))
-	copy(buf, src[rp:])
+	// Finish rejects trailing bytes, so together with the read below the data
+	// must be exactly the number of bytes bitLen calls for.
+	data := r.Bytes((int(bitLen) + 7) / 8)
+	if err := r.Finish(); err != nil {
+		return fmt.Errorf("invalid length for bit/varbit: bitLen=%d: %w", bitLen, err)
+	}
+
+	buf := make([]byte, len(data))
+	copy(buf, data)
 
 	return scanner.ScanBits(Bits{Bytes: buf, Len: bitLen, Valid: true})
 }
@@ -183,7 +201,7 @@ func (scanPlanBinaryBitsToBitsScanner) Scan(src []byte, dst any) error {
 type scanPlanTextAnyToBitsScanner struct{}
 
 func (scanPlanTextAnyToBitsScanner) Scan(src []byte, dst any) error {
-	scanner := (dst).(BitsScanner)
+	scanner := dst.(BitsScanner)
 
 	if src == nil {
 		return scanner.ScanBits(Bits{})
